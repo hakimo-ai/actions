@@ -64,7 +64,7 @@ inputs:
     required: false
     default: '10'
   scanners:
-    description: Comma-separated allow-list of which scanners to run (grype, trivy, semgrep, yarn-audit). Defaults to grype,trivy,semgrep — yarn-audit is opt-in so existing callers are unaffected until they add it. yarn-audit only runs when yarn.lock is detected; on non-yarn repos it is a no-op regardless. Excluded scanners show as "not run (scanners input)" in the summary/comment rather than a false "0 findings".
+    description: Comma-separated allow-list of which scanners to run (grype, trivy, semgrep, yarn-audit, gitleaks). Defaults to grype,trivy,semgrep — yarn-audit and gitleaks are opt-in so existing callers are unaffected until they add them. yarn-audit only runs when yarn.lock is detected; on non-yarn repos it is a no-op regardless. Excluded scanners show as "not run (scanners input)" in the summary/comment rather than a false "0 findings".
     required: false
     default: 'grype,trivy,semgrep'
 
@@ -117,6 +117,15 @@ outputs:
   yarn-audit-count:
     description: Number of net-new yarn audit advisories at or above severity-cutoff.
     value: ${{ steps.yarn-audit-summary.outputs.count }}
+  gitleaks-ran:
+    description: Whether Gitleaks actually ran - 'false' when excluded via the scanners input, 'true' otherwise. See grype-ran for why this is distinct from gitleaks-failed.
+    value: ${{ steps.gitleaks-summary.outputs.ran }}
+  gitleaks-failed:
+    description: Whether Gitleaks ran but crashed/failed to install - 'true'/'false'. Only meaningful when gitleaks-ran is 'true'.
+    value: ${{ steps.gitleaks-summary.outputs.failed }}
+  gitleaks-count:
+    description: Number of Gitleaks secret findings.
+    value: ${{ steps.gitleaks-summary.outputs.count }}
 
 runs:
   using: composite
@@ -174,7 +183,7 @@ runs:
         # value) used to silently match no case arm, leaving all three
         # booleans false - every scanner skipped, total-findings=0, job goes
         # green having scanned nothing. Now both cases hard-error instead.
-        grype=false; trivy=false; semgrep=false; yarn_audit=false
+        grype=false; trivy=false; semgrep=false; yarn_audit=false; gitleaks=false
         IFS=',' read -ra list <<< "$SCANNERS"
         for s in "${list[@]}"; do
           s="$(echo "$s" | xargs)"  # trim whitespace
@@ -183,21 +192,23 @@ runs:
             trivy) trivy=true ;;
             semgrep) semgrep=true ;;
             yarn-audit) yarn_audit=true ;;
+            gitleaks) gitleaks=true ;;
             '') : ;;  # tolerate a stray empty entry, e.g. a trailing comma
             *)
-              echo "::error::scanners input has unrecognized value '$s' - must be a comma-separated list containing only: grype, trivy, semgrep, yarn-audit"
+              echo "::error::scanners input has unrecognized value '$s' - must be a comma-separated list containing only: grype, trivy, semgrep, yarn-audit, gitleaks"
               exit 1
               ;;
           esac
         done
-        if [ "$grype" = false ] && [ "$trivy" = false ] && [ "$semgrep" = false ] && [ "$yarn_audit" = false ]; then
-          echo "::error::scanners input ('$SCANNERS') resolved to no enabled scanners - must include at least one of: grype, trivy, semgrep, yarn-audit"
+        if [ "$grype" = false ] && [ "$trivy" = false ] && [ "$semgrep" = false ] && [ "$yarn_audit" = false ] && [ "$gitleaks" = false ]; then
+          echo "::error::scanners input ('$SCANNERS') resolved to no enabled scanners - must include at least one of: grype, trivy, semgrep, yarn-audit, gitleaks"
           exit 1
         fi
         echo "grype=$grype" >> "$GITHUB_OUTPUT"
         echo "trivy=$trivy" >> "$GITHUB_OUTPUT"
         echo "semgrep=$semgrep" >> "$GITHUB_OUTPUT"
         echo "yarn-audit=$yarn_audit" >> "$GITHUB_OUTPUT"
+        echo "gitleaks=$gitleaks" >> "$GITHUB_OUTPUT"
 
     - name: Map severity threshold for Trivy
       id: severity
@@ -721,6 +732,80 @@ runs:
           echo "yarn audit findings (npm advisory DB): $count" >> "$GITHUB_STEP_SUMMARY"
         fi
 
+    - name: Run Gitleaks (secret scanning)
+      id: gitleaks
+      if: steps.scanners.outputs.gitleaks == 'true'
+      continue-on-error: true
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        BEFORE_SHA: ${{ github.event.before }}
+        HEAD_SHA: ${{ github.sha }}
+      run: |
+        set -uo pipefail
+
+        gitleaks_version="8.21.2"
+        curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${gitleaks_version}/gitleaks_${gitleaks_version}_linux_x64.tar.gz" \
+          | tar xzf - -C /usr/local/bin gitleaks
+
+        # Diff-aware: on pull_request scan only commits introduced by this PR;
+        # on push scan only the range since the before-SHA. Falls back to a
+        # full source scan if the boundary commit isn't available locally.
+        log_opts_args=""
+        if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ]; then
+          if git cat-file -e "$BASE_SHA" 2>/dev/null; then
+            log_opts_args="--log-opts ${BASE_SHA}..HEAD"
+            echo "Gitleaks: diff-aware PR scan, range ${BASE_SHA}..HEAD"
+          else
+            echo "::warning::gitleaks diff-aware: base commit $BASE_SHA not available locally (checkout needs fetch-depth: 0) - falling back to full source scan"
+          fi
+        elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+          if git cat-file -e "$BEFORE_SHA" 2>/dev/null; then
+            log_opts_args="--log-opts ${BEFORE_SHA}..${HEAD_SHA}"
+            echo "Gitleaks: push range scan, range ${BEFORE_SHA}..${HEAD_SHA}"
+          else
+            echo "::warning::gitleaks diff-aware: before commit $BEFORE_SHA not available locally - falling back to full source scan"
+          fi
+        fi
+
+        # --exit-code 0: gitleaks exits 0 regardless of findings; we gate on
+        # the report content in the summary step rather than on exit code.
+        # shellcheck disable=SC2086
+        gitleaks detect --source . $log_opts_args \
+          --report-format json --report-path gitleaks-results.json \
+          --redact --exit-code 0
+
+        # Gitleaks only writes the report when findings exist - normalise to
+        # an empty array so downstream steps always see valid JSON.
+        if [ ! -f gitleaks-results.json ]; then
+          echo '[]' > gitleaks-results.json
+        fi
+
+    - name: Summarize Gitleaks findings
+      id: gitleaks-summary
+      if: always()
+      shell: bash
+      env:
+        GITLEAKS_OUTCOME: ${{ steps.gitleaks.outcome }}
+      run: |
+        if [ "$GITLEAKS_OUTCOME" = "skipped" ]; then
+          echo "ran=false" >> "$GITHUB_OUTPUT"
+          echo "failed=false" >> "$GITHUB_OUTPUT"
+          echo "count=0" >> "$GITHUB_OUTPUT"
+        elif [ "$GITLEAKS_OUTCOME" = "failure" ]; then
+          echo "ran=true" >> "$GITHUB_OUTPUT"
+          echo "failed=true" >> "$GITHUB_OUTPUT"
+          echo "count=0" >> "$GITHUB_OUTPUT"
+          echo "Gitleaks: scan failed to run (see logs) — findings below are incomplete" >> "$GITHUB_STEP_SUMMARY"
+        else
+          count=$(jq 'length' gitleaks-results.json 2>/dev/null | awk '{s+=$1} END {print s+0}') || true
+          echo "ran=true" >> "$GITHUB_OUTPUT"
+          echo "failed=false" >> "$GITHUB_OUTPUT"
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          echo "Gitleaks findings (secrets): $count" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
     - name: Evaluate findings
       id: gate
       if: always()
@@ -735,11 +820,13 @@ runs:
         SEMGREP_FAILED: ${{ steps.semgrep-summary.outputs.failed }}
         YARN_AUDIT_COUNT: ${{ steps.yarn-audit-summary.outputs.count }}
         YARN_AUDIT_FAILED: ${{ steps.yarn-audit-summary.outputs.failed }}
+        GITLEAKS_COUNT: ${{ steps.gitleaks-summary.outputs.count }}
+        GITLEAKS_FAILED: ${{ steps.gitleaks-summary.outputs.failed }}
         SAST_RAN: ${{ steps.detect.outputs.sast }}
         FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
         FAIL_ON_SECRETS: ${{ inputs.fail-on-secrets }}
       run: |
-        total=$(( ${GRYPE_COUNT:-0} + ${TRIVY_COUNT:-0} + ${SEMGREP_COUNT:-0} + ${YARN_AUDIT_COUNT:-0} ))
+        total=$(( ${GRYPE_COUNT:-0} + ${TRIVY_COUNT:-0} + ${SEMGREP_COUNT:-0} + ${YARN_AUDIT_COUNT:-0} + ${GITLEAKS_COUNT:-0} ))
         echo "total-findings=$total" >> "$GITHUB_OUTPUT"
 
         failed=""
@@ -747,6 +834,7 @@ runs:
         [ "${TRIVY_FAILED:-false}" = "true" ] && failed="${failed}Trivy,"
         if [ "$SAST_RAN" = "true" ] && [ "${SEMGREP_FAILED:-false}" = "true" ]; then failed="${failed}Semgrep,"; fi
         [ "${YARN_AUDIT_FAILED:-false}" = "true" ] && failed="${failed}yarn audit,"
+        [ "${GITLEAKS_FAILED:-false}" = "true" ] && failed="${failed}Gitleaks,"
         failed="${failed%,}"
 
         if [ -n "$failed" ]; then
@@ -759,7 +847,7 @@ runs:
         fi
 
         if [ "$total" -gt 0 ]; then
-          echo "Security scan found $total finding(s) across Grype, Trivy, Semgrep, and yarn audit."
+          echo "Security scan found $total finding(s) across Grype, Trivy, Semgrep, yarn audit, and Gitleaks."
         else
           echo "No findings."
         fi
@@ -784,6 +872,7 @@ runs:
           trivy-results.json
           semgrep-results.json
           yarn-audit-results.json
+          gitleaks-results.json
         if-no-files-found: ignore
         retention-days: 30
 
@@ -800,6 +889,8 @@ runs:
         YARN_AUDIT_FAILED: ${{ steps.yarn-audit-summary.outputs.failed }}
         YARN_AUDIT_RAN: ${{ steps.yarn-audit-summary.outputs.ran }}
         YARN_DETECTED: ${{ steps.detect.outputs.yarn }}
+        GITLEAKS_FAILED: ${{ steps.gitleaks-summary.outputs.failed }}
+        GITLEAKS_RAN: ${{ steps.gitleaks-summary.outputs.ran }}
         ANY_FAILED: ${{ steps.gate.outputs.any-failed }}
         FAILED_SCANNERS: ${{ steps.gate.outputs.failed-scanners }}
         SAST_RAN: ${{ steps.detect.outputs.sast }}
@@ -888,6 +979,12 @@ runs:
 
           for (const a of asArray(readJson('yarn-audit-results.json')?.advisories)) {
             push('yarn audit', a.severity, `npm-advisory-${a.id}`, `in \`${a.module_name || '?'}@${a.version || '?'}\` — ${a.title || ''}`);
+          }
+
+          for (const f of asArray(readJson('gitleaks-results.json'))) {
+            // Gitleaks severity field is optional (not all rules set it);
+            // fall back to 'high' since any secret finding is high-impact.
+            push('Gitleaks', f.Severity || 'high', f.RuleID || 'unknown', `in \`${f.File || '?'}:${f.StartLine ?? '?'}\``);
           }
 
           // --- Severity breakdown, overall and per-scanner (drives the header
@@ -983,6 +1080,8 @@ runs:
           const grypeTarget = process.env.GRYPE_IMAGE
             ? `image \`${process.env.GRYPE_IMAGE}\``
             : 'path scan';
+          const gitleaksRow = scannerRow('Gitleaks (secret scanning)', 'Gitleaks', process.env.GITLEAKS_FAILED, process.env.GITLEAKS_RAN);
+
           bodyLines.push(
             '| Scanner | \u{1F534} | \u{1F7E0} | \u{1F7E1} | \u{1F535} | ⚪ | Total |',
             '|---|---|---|---|---|---|---|',
@@ -990,6 +1089,7 @@ runs:
             scannerRow('Trivy (secrets + IaC misconfig)', 'Trivy', process.env.TRIVY_FAILED, process.env.TRIVY_RAN),
             semgrepRow,
             yarnAuditRow,
+            gitleaksRow,
             '',
           );
           if (detailsBlock) {
