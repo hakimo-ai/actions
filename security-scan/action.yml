@@ -55,6 +55,10 @@ inputs:
       "1139346:2026-11-07,1240992:2026-11-07"
     required: false
     default: ''
+  gitleaks-diff-aware:
+    description: On pull_request events, scan only the commit range since the PR's base commit (via --log-opts); on push, since the previous commit. See README for the full diff-aware fallback/caveats shared with the other scanners' equivalent inputs.
+    required: false
+    default: 'true'
   comment-on-pr:
     description: "Post/update a PR comment with the findings summary (requires 'pull-requests: write' in the caller). No-op outside pull_request/pull_request_target events."
     required: false
@@ -742,25 +746,32 @@ runs:
         BASE_SHA: ${{ github.event.pull_request.base.sha }}
         BEFORE_SHA: ${{ github.event.before }}
         HEAD_SHA: ${{ github.sha }}
+        DIFF_AWARE: ${{ inputs.gitleaks-diff-aware }}
+        # Passed via env, not spliced into the run: script directly - see
+        # scan_target in the Grype step for why (closes the same
+        # script-injection vector).
+        SCAN_PATH: ${{ inputs.path }}
       run: |
-        set -uo pipefail
+        set -euo pipefail
 
         gitleaks_version="8.21.2"
         curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${gitleaks_version}/gitleaks_${gitleaks_version}_linux_x64.tar.gz" \
           | tar xzf - -C /usr/local/bin gitleaks
 
-        # Diff-aware: on pull_request scan only commits introduced by this PR;
-        # on push scan only the range since the before-SHA. Falls back to a
-        # full source scan if the boundary commit isn't available locally.
+        # Diff-aware (see README for the full explanation): on pull_request
+        # scan only commits introduced by this PR; on push scan only the
+        # range since the before-SHA. Falls back to a full source scan if
+        # the boundary commit isn't available locally, or does a full scan
+        # unconditionally when gitleaks-diff-aware is false.
         log_opts_args=""
-        if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ]; then
+        if [ "$EVENT_NAME" = "pull_request" ] && [ "$DIFF_AWARE" = "true" ] && [ -n "$BASE_SHA" ]; then
           if git cat-file -e "$BASE_SHA" 2>/dev/null; then
             log_opts_args="--log-opts ${BASE_SHA}..HEAD"
             echo "Gitleaks: diff-aware PR scan, range ${BASE_SHA}..HEAD"
           else
             echo "::warning::gitleaks diff-aware: base commit $BASE_SHA not available locally (checkout needs fetch-depth: 0) - falling back to full source scan"
           fi
-        elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+        elif [ "$EVENT_NAME" = "push" ] && [ "$DIFF_AWARE" = "true" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
           if git cat-file -e "$BEFORE_SHA" 2>/dev/null; then
             log_opts_args="--log-opts ${BEFORE_SHA}..${HEAD_SHA}"
             echo "Gitleaks: push range scan, range ${BEFORE_SHA}..${HEAD_SHA}"
@@ -772,7 +783,7 @@ runs:
         # --exit-code 0: gitleaks exits 0 regardless of findings; we gate on
         # the report content in the summary step rather than on exit code.
         # shellcheck disable=SC2086
-        gitleaks detect --source . $log_opts_args \
+        gitleaks detect --source "$SCAN_PATH" $log_opts_args \
           --report-format json --report-path gitleaks-results.json \
           --redact --exit-code 0
 
@@ -788,6 +799,7 @@ runs:
       shell: bash
       env:
         GITLEAKS_OUTCOME: ${{ steps.gitleaks.outcome }}
+        SEVERITY_CUTOFF: ${{ inputs.severity-cutoff }}
       run: |
         if [ "$GITLEAKS_OUTCOME" = "skipped" ]; then
           echo "ran=false" >> "$GITHUB_OUTPUT"
@@ -798,6 +810,15 @@ runs:
           echo "failed=true" >> "$GITHUB_OUTPUT"
           echo "count=0" >> "$GITHUB_OUTPUT"
           echo "Gitleaks: scan failed to run (see logs) — findings below are incomplete" >> "$GITHUB_STEP_SUMMARY"
+        elif [ "$SEVERITY_CUTOFF" = "critical" ]; then
+          # Gitleaks' report has no severity field at all (see README) - every
+          # finding is treated as 'high' by convention (matching the PR
+          # comment formatter's fallback), so a 'critical' cutoff excludes
+          # them all rather than silently ignoring severity-cutoff.
+          echo "ran=true" >> "$GITHUB_OUTPUT"
+          echo "failed=false" >> "$GITHUB_OUTPUT"
+          echo "count=0" >> "$GITHUB_OUTPUT"
+          echo "Gitleaks findings (secrets): 0 (severity-cutoff is 'critical'; Gitleaks findings are treated as 'high')" >> "$GITHUB_STEP_SUMMARY"
         else
           count=$(jq 'length' gitleaks-results.json 2>/dev/null | awk '{s+=$1} END {print s+0}') || true
           echo "ran=true" >> "$GITHUB_OUTPUT"
@@ -856,6 +877,10 @@ runs:
         if [ "$FAIL_ON_SECRETS" = "true" ] && [ "${TRIVY_SECRETS_COUNT:-0}" -gt 0 ]; then
           secrets_blocking="true"
           echo "::error::fail-on-secrets is set and Trivy found ${TRIVY_SECRETS_COUNT} secret(s)."
+        fi
+        if [ "$FAIL_ON_SECRETS" = "true" ] && [ "${GITLEAKS_COUNT:-0}" -gt 0 ]; then
+          secrets_blocking="true"
+          echo "::error::fail-on-secrets is set and Gitleaks found ${GITLEAKS_COUNT} secret(s)."
         fi
 
         if [ -n "$failed" ] || { [ "$total" -gt 0 ] && [ "$FAIL_ON_FINDINGS" = "true" ]; } || [ "$secrets_blocking" = "true" ]; then

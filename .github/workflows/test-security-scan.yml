@@ -47,6 +47,7 @@ jobs:
         with:
           path: security-scan/test-fixtures
           severity-cutoff: low
+          scanners: 'grype,trivy,semgrep,gitleaks'
           # Both diff-aware filters compare PR head vs base branch and
           # suppress findings unchanged since the base commit. The seeded
           # fixtures are already committed on both sides of any PR that
@@ -57,6 +58,7 @@ jobs:
           grype-diff-aware: 'false'
           semgrep-diff-aware: 'false'
           yarn-audit-diff-aware: 'false'
+          gitleaks-diff-aware: 'false'
           comment-on-pr: 'false'
           fail-on-findings: 'false'
 
@@ -71,6 +73,8 @@ jobs:
           TRIVY_SECRETS_COUNT: ${{ steps.scan.outputs.trivy-secrets-count }}
           SEMGREP_FAILED: ${{ steps.scan.outputs.semgrep-failed }}
           SEMGREP_COUNT: ${{ steps.scan.outputs.semgrep-count }}
+          GITLEAKS_FAILED: ${{ steps.scan.outputs.gitleaks-failed }}
+          GITLEAKS_COUNT: ${{ steps.scan.outputs.gitleaks-count }}
         run: |
           ok=true
 
@@ -91,6 +95,11 @@ jobs:
 
           if [ "$SEMGREP_FAILED" = "true" ] || [ "${SEMGREP_COUNT:-0}" -eq 0 ]; then
             echo "::error::Semgrep lane: expected >=1 finding from the seeded test-fixtures/app.py (subprocess shell=True), got failed=$SEMGREP_FAILED count=$SEMGREP_COUNT. A version/ruleset bump likely broke install or result-parsing."
+            ok=false
+          fi
+
+          if [ "$GITLEAKS_FAILED" = "true" ] || [ "${GITLEAKS_COUNT:-0}" -eq 0 ]; then
+            echo "::error::Gitleaks lane: expected >=1 finding from the seeded test-fixtures/fake-secret.env (same fixture Trivy's secret lane uses), got failed=$GITLEAKS_FAILED count=$GITLEAKS_COUNT. A version bump likely broke install or result-parsing."
             ok=false
           fi
 
